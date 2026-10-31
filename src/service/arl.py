@@ -2,25 +2,20 @@ import glob
 import logging
 from multiprocessing import Pool
 from time import perf_counter
+from typing import Annotated
 
 from apyori import apriori
+from fastapi import Depends
 
-from ..repository.ArlRepository import ArlRepository
-from .CacheService import CacheServiceInterface
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    filename="py_log.log",
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+from ..repository.arl_repository import ArlRepository
+from .cache_service import JsonFileCacheService
 
 
 class AssociationRulesMiner:
     def __init__(
         self,
-        arl_repo: ArlRepository,
-        cache_service: CacheServiceInterface,
+        arl_repo: Annotated[ArlRepository, Depends(ArlRepository)],
+        cache_service: Annotated[JsonFileCacheService, Depends(JsonFileCacheService)],
         cache_dir: str = "",
         cache_prefix: str = "data_for_arl",
     ):

@@ -3,21 +3,16 @@ import logging
 from multiprocessing import Pool
 from pathlib import Path
 from time import perf_counter
-from typing import Any, Dict, List, Tuple
+from typing import Any, Annotated
+
+from fastapi import Depends
 
 import numpy as np
 import pandas as pd
 from implicit.gpu.als import AlternatingLeastSquares
 from scipy.sparse import coo_matrix, csr_matrix, load_npz, save_npz
 
-from src.repository.AlsRepository import AlsRepository
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    filename="py_log.log",
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
+from src.repository.als_repository import AlsRepository
 
 
 class AlternatingLeastSquaresService:
@@ -25,7 +20,7 @@ class AlternatingLeastSquaresService:
 
     def __init__(
         self,
-        als_repo: AlsRepository,
+        als_repo: Annotated[AlsRepository, Depends(AlsRepository)],
         cache_prefix: str = "data_for_als",
         factors: int = 20,
         regularization: float = 0.01,
@@ -69,13 +64,13 @@ class AlternatingLeastSquaresService:
 
         return len(self._calculate_recommendations(top_k=top_k))
 
-    def get_recommendations(self, top_k: int) -> List[Dict[str, Any]]:
+    def get_recommendations(self, top_k: int) -> list[dict[str, Any]]:
         """
         Args:
             top_k: Number of recommended items per user.
 
         Returns:
-            List[Dict[str, Any]]: Recommendation records.
+            list[dict[str, Any]]: Recommendation records.
         """
         if self._has_model_artifacts():
             logging.info(
@@ -85,7 +80,7 @@ class AlternatingLeastSquaresService:
 
         return self._calculate_recommendations(top_k=top_k)
 
-    def _artifact_paths(self) -> Dict[str, Path]:
+    def _artifact_paths(self) -> dict[str, Path]:
         """Return filesystem paths for persisted ALS artifacts."""
         return {
             "model": Path(f"{self.cache_prefix}_model.npz"),
@@ -101,8 +96,8 @@ class AlternatingLeastSquaresService:
     def _save_model_artifacts(
         self,
         model: AlternatingLeastSquares,
-        user_dict: Dict[int, Any],
-        item_dict: Dict[int, Any],
+        user_dict: dict[int, Any],
+        item_dict: dict[int, Any],
         user_items_matrix: csr_matrix,
     ) -> None:
         """Persist trained model, id mappings and user-items matrix to cache."""
@@ -120,7 +115,7 @@ class AlternatingLeastSquaresService:
 
     def _load_model_artifacts(
         self,
-    ) -> Tuple[AlternatingLeastSquares, Dict[int, Any], Dict[int, Any], csr_matrix]:
+    ) -> tuple[AlternatingLeastSquares, dict[int, Any], dict[int, Any], csr_matrix]:
         """Load trained model, mappings and sparse user-items matrix from cache."""
         paths = self._artifact_paths()
         model = AlternatingLeastSquares.load(str(paths["model"]))
@@ -139,7 +134,7 @@ class AlternatingLeastSquaresService:
 
     def _generate_recommendations_from_artifacts(
         self, top_k: int
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Generate recommendations from cached model artifacts without retraining."""
         model, user_dict, item_dict, user_items_matrix = self._load_model_artifacts()
         return self._build_recommendations(
@@ -173,7 +168,7 @@ class AlternatingLeastSquaresService:
 
         return chunk_df
 
-    def _calculate_recommendations(self, top_k: int) -> List[Dict[str, Any]]:
+    def _calculate_recommendations(self, top_k: int) -> list[dict[str, Any]]:
         self._validate_gpu_configuration()
 
         table_postfixes = [
@@ -233,7 +228,7 @@ class AlternatingLeastSquaresService:
         self,
         interactions_df: pd.DataFrame,
         top_k: int,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Train one ALS model on all synchronized interactions and produce recs.
 
         Args:
@@ -241,7 +236,7 @@ class AlternatingLeastSquaresService:
             top_k: Number of recommendations per user.
 
         Returns:
-            List[Dict[str, Any]]: Recommendation records per user.
+            list[dict[str, Any]]: Recommendation records per user.
         """
         logging.info("training single ALS model")
         train_start = perf_counter()
@@ -304,10 +299,10 @@ class AlternatingLeastSquaresService:
         self,
         model: AlternatingLeastSquares,
         user_items_matrix: csr_matrix,
-        user_dict: Dict[int, Any],
-        item_dict: Dict[int, Any],
+        user_dict: dict[int, Any],
+        item_dict: dict[int, Any],
         top_k: int,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Build top-k recommendations for all users from trained model artifacts."""
         candidate_users = np.where(user_items_matrix.getnnz(axis=1) > 0)[0].astype(
             np.int32
@@ -334,7 +329,7 @@ class AlternatingLeastSquaresService:
         recs_df["article_id"] = recs_df["item_idx"].map(item_dict)
         recs_df["score"] = recs_df["score"].astype(float)
 
-        recs_by_user: List[Dict[str, Any]] = []
+        recs_by_user: list[dict[str, Any]] = []
         for customer_id, group in recs_df.groupby("customer_id"):
             recommendations = [
                 {"article_id": int(row["article_id"]), "score": float(row["score"])}

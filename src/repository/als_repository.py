@@ -1,7 +1,6 @@
 import logging
 import os
 from time import perf_counter
-from typing import List, Tuple
 from uuid import uuid4
 
 import psycopg2
@@ -36,15 +35,7 @@ class AlsRepository:
 
     def get_user_item_interactions(
         self, transactions_postfix: str
-    ) -> List[Tuple[str, str, int]]:
-        """
-        Args:
-            transactions_postfix: Suffix for partition table name, e.g. ``_2019_03``.
-
-        Returns:
-            List[Tuple[str, str, int]]: Sequence of
-                ``(t_dat, customer_id, article_id)`` rows.
-        """
+    ) -> list[tuple[str, str, int]]:
         query = f"""
             select
                 t_dat,
@@ -62,7 +53,7 @@ class AlsRepository:
                 cursor.itersize = 20_000
                 cursor.execute(query)
 
-                result: List[Tuple[str, str, int]] = []
+                result: list[tuple[str, str, int]] = []
                 while True:
                     rows = cursor.fetchmany(20_000)
                     if not rows:
