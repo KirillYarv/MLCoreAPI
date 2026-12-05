@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from src.schemas.response import BaseResponse
 
 
+logging = logging.getLogger(__name__)
 router = APIRouter()
 
 
@@ -20,7 +21,6 @@ def get_main():
                 "/api/pairs/{product_id}",
                 "/api/als/recommendations/{user_id}",
                 "/api/als/refresh",
-                "/db/isconnect",
             ],
         },
         message="Service is running",

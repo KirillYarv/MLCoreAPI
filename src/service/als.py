@@ -1,6 +1,5 @@
 import json
 import logging
-from multiprocessing import Pool
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Annotated
@@ -15,6 +14,9 @@ from scipy.sparse import coo_matrix, csr_matrix, load_npz, save_npz
 from src.repository.als_repository import AlsRepository
 
 
+logging = logging.getLogger(__name__)
+
+
 class AlternatingLeastSquaresService:
     """ALS-based recommendation service with file cache and multiprocessing."""
 
@@ -26,59 +28,35 @@ class AlternatingLeastSquaresService:
         regularization: float = 0.01,
         iterations: int = 20,
         pool_processes: int = 3,
-        use_gpu: bool = True,
     ) -> None:
-        """
-        Args:
-            als_repo: Repository for reading interaction data.
-            cache_prefix: Prefix for cache file names.
-            factors: Number of latent factors in ALS model.
-            regularization: L2 regularization coefficient.
-            iterations: Number of ALS optimization iterations.
-            pool_processes: Number of worker processes for DB reads.
-            use_gpu: Enable GPU backend for ALS training.
-        """
         self.als_repo = als_repo
         self.cache_prefix = cache_prefix
         self.factors = factors
         self.regularization = regularization
         self.iterations = iterations
         self.pool_processes = pool_processes
-        self.use_gpu = use_gpu
 
-        self.all_users_count: int = self.als_repo.get_count("customers", "customer_id")
-        self.all_items_count: int = self.als_repo.get_count("articles", "article_id")
-
-    def refresh_recommendations(self, top_k: int = 12) -> int:
-        """
-        Args:
-            top_k: Number of recommended items per user.
-
-        Returns:
-            int: Number of recomputed recommendation records.
-        """
-
+    async def refresh_recommendations(self) -> None:
         for artifact_path in self._artifact_paths().values():
             if artifact_path.exists():
                 artifact_path.unlink()
 
-        return len(self._calculate_recommendations(top_k=top_k))
+        await self._calculate_recommendations()
 
-    def get_recommendations(self, top_k: int) -> list[dict[str, Any]]:
-        """
-        Args:
-            top_k: Number of recommended items per user.
-
-        Returns:
-            list[dict[str, Any]]: Recommendation records.
-        """
+    async def get_recommendations(self, top_k: int) -> list[dict[str, Any]]:
         if self._has_model_artifacts():
             logging.info(
                 "ALS artifacts found. Loading model and generating recommendations."
             )
             return self._generate_recommendations_from_artifacts(top_k=top_k)
 
-        return self._calculate_recommendations(top_k=top_k)
+        await self._calculate_recommendations()
+
+        return self._generate_recommendations_from_artifacts(top_k=top_k)
+
+    async def _set_count_user_item(self) -> None:
+        self.all_users_count = await self.als_repo.get_count("customers", "customer_id")
+        self.all_items_count = await self.als_repo.get_count("articles", "article_id")
 
     def _artifact_paths(self) -> dict[str, Path]:
         """Return filesystem paths for persisted ALS artifacts."""
@@ -100,7 +78,6 @@ class AlternatingLeastSquaresService:
         item_dict: dict[int, Any],
         user_items_matrix: csr_matrix,
     ) -> None:
-        """Persist trained model, id mappings and user-items matrix to cache."""
         paths = self._artifact_paths()
         model.save(str(paths["model"]))
 
@@ -116,7 +93,6 @@ class AlternatingLeastSquaresService:
     def _load_model_artifacts(
         self,
     ) -> tuple[AlternatingLeastSquares, dict[int, Any], dict[int, Any], csr_matrix]:
-        """Load trained model, mappings and sparse user-items matrix from cache."""
         paths = self._artifact_paths()
         model = AlternatingLeastSquares.load(str(paths["model"]))
 
@@ -135,7 +111,6 @@ class AlternatingLeastSquaresService:
     def _generate_recommendations_from_artifacts(
         self, top_k: int
     ) -> list[dict[str, Any]]:
-        """Generate recommendations from cached model artifacts without retraining."""
         model, user_dict, item_dict, user_items_matrix = self._load_model_artifacts()
         return self._build_recommendations(
             model=model,
@@ -145,13 +120,8 @@ class AlternatingLeastSquaresService:
             top_k=top_k,
         )
 
-    def _get_repository_data(self, transactions_postfix: str) -> pd.DataFrame:
-        """Load interactions for one partition and persist them to cache.
-
-        Args:
-            transactions_postfix: Transactions table postfix, e.g. ``_2019_03``.
-        """
-        data = self.als_repo.get_user_item_interactions(transactions_postfix)
+    async def _get_repository_data(self, transactions_postfix: str) -> pd.DataFrame:
+        data = await self.als_repo.get_user_item_interactions(transactions_postfix)
 
         logging.info("Make dataframe")
 
@@ -168,8 +138,9 @@ class AlternatingLeastSquaresService:
 
         return chunk_df
 
-    def _calculate_recommendations(self, top_k: int) -> list[dict[str, Any]]:
+    async def _calculate_recommendations(self) -> None:
         self._validate_gpu_configuration()
+        await self._set_count_user_item()
 
         table_postfixes = [
             "_2019_11",
@@ -179,23 +150,23 @@ class AlternatingLeastSquaresService:
         interactions_df = pd.DataFrame(columns=["t_dat", "customer_id", "article_id"])
         interactions_df["t_dat"] = pd.to_datetime(interactions_df["t_dat"])
 
-        with Pool(processes=self.pool_processes) as pool:
-            fetch_start = perf_counter()
-            result = pool.imap(self._get_repository_data, table_postfixes)
+        fetch_start = perf_counter()
 
-            for chunk_df in result:
-                logging.debug("Appending chunk_df to interactions_df")
-                interactions_df = pd.concat([interactions_df, chunk_df])
+        for postfix in table_postfixes:
+            interactions_df = pd.concat([
+                interactions_df, 
+                await self._get_repository_data(postfix)
+            ])
 
-            fetch_end = perf_counter()
-            del result
-            logging.info(
-                "ALS data fetch multiprocessing completed in %.3f sec",
-                fetch_end - fetch_start,
-            )
+        fetch_end = perf_counter()
+        
+        logging.info(
+            "ALS data fetch multiprocessing completed in %.3f sec",
+            fetch_end - fetch_start,
+        )
 
         if interactions_df.empty:
-            return []
+            return
 
         logging.info("Sorting interactions_df by t_dat")
         interactions_df = interactions_df.sort_values(by="t_dat")
@@ -208,9 +179,7 @@ class AlternatingLeastSquaresService:
         )
         logging.info(f"filtered interactions_df shape: {interactions_df.shape}")
 
-        recs = self._train_single_model(interactions_df=interactions_df, top_k=top_k)
-
-        return recs
+        self._train_single_model(interactions_df=interactions_df)
 
     def _filter_data(
         self, df: pd.DataFrame, user_count: int = 10, item_count: int = 20
@@ -227,17 +196,7 @@ class AlternatingLeastSquaresService:
     def _train_single_model(
         self,
         interactions_df: pd.DataFrame,
-        top_k: int,
-    ) -> list[dict[str, Any]]:
-        """Train one ALS model on all synchronized interactions and produce recs.
-
-        Args:
-            interactions_df: Flattened interactions from all DB partitions.
-            top_k: Number of recommendations per user.
-
-        Returns:
-            list[dict[str, Any]]: Recommendation records per user.
-        """
+    ) -> None:
         logging.info("training single ALS model")
         train_start = perf_counter()
 
@@ -263,8 +222,10 @@ class AlternatingLeastSquaresService:
         del user_codes, item_codes, user_map, item_map
 
         matrix = self._to_user_item_coo(interactions_df).tocsr()
-
+        
         logging.info("matrix shape: %s", matrix.shape)
+
+        del interactions_df
 
         model.fit(matrix)
         logging.info("model fitted")
@@ -277,23 +238,13 @@ class AlternatingLeastSquaresService:
         )
         logging.info("ALS model artifacts saved")
 
-        logging.info("getting recommendations")
-        recs_by_user = self._build_recommendations(
-            model=model,
-            user_items_matrix=matrix,
-            user_dict=user_dict,
-            item_dict=item_dict,
-            top_k=top_k,
-        )
-
         del matrix
 
         train_end = perf_counter()
         logging.info(
-            "ALS single-process train/recommend completed in %.3f sec",
+            "ALS single-process train completed in %.3f sec",
             train_end - train_start,
         )
-        return recs_by_user
 
     def _build_recommendations(
         self,
@@ -359,8 +310,6 @@ class AlternatingLeastSquaresService:
         Raises:
             RuntimeError: If GPU mode is requested but CUDA backend is unavailable.
         """
-        if not self.use_gpu:
-            return
 
         try:
             from implicit import gpu as implicit_gpu

@@ -12,17 +12,19 @@ from src.service.arl import AssociationRulesMiner
 
 PAIR_CACHE_TIME = 86400
 
+
+logging = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/pairs")
 
 
 @router.get("/", response_model=BaseResponse)
-def get_pairs(
+async def get_pairs(
     cache_service: Annotated[RedisCacheService, Depends(RedisCacheService)],
     miner: Annotated[AssociationRulesMiner, Depends(AssociationRulesMiner)]
 ) -> BaseResponse:
     logging.info("Catch /api/pairs")
     start = perf_counter()
-    user_cache = cache_service.load("pairs_result")
+    user_cache = await cache_service.load("pairs_result")
     if user_cache:
         pairs = json.loads(user_cache)
 
@@ -31,9 +33,9 @@ def get_pairs(
             data=pairs,
             message=f"Association pairs fetched: unique_pairs={len(pairs)}",
         )
-    pairs = miner.get_pairs()
+    pairs = await miner.get_pairs()
 
-    cache_service.save(pairs, "pairs_result", PAIR_CACHE_TIME)
+    await cache_service.save(pairs, "pairs_result", PAIR_CACHE_TIME)
 
     end = perf_counter()
     logging.info(f"get_pairs took {end - start} seconds")
@@ -46,14 +48,14 @@ def get_pairs(
 
 
 @router.get("/{product_id}", response_model=BaseResponse)
-def get_pairs_by_id(
+async def get_pairs_by_id(
     product_id: str,
     cache_service: Annotated[RedisCacheService, Depends(RedisCacheService)],
     miner: Annotated[AssociationRulesMiner, Depends(AssociationRulesMiner)]
 ) -> BaseResponse:
     logging.info(f"Catch /api/pairs/{product_id}")
     start = perf_counter()
-    user_cache = cache_service.load(f"pairs_result_{product_id}")
+    user_cache = await cache_service.load(f"pairs_result_{product_id}")
     if user_cache:
         pairs = json.loads(user_cache)
         return BaseResponse(
@@ -62,7 +64,7 @@ def get_pairs_by_id(
             message=f"Association pairs fetched: unique_pairs={len(pairs)}",
         )
 
-    data = miner.get_pairs()
+    data = await miner.get_pairs()
     filtered_data: list[str] = []
     for pair in data:
         if product_id in pair[0]:
@@ -72,7 +74,7 @@ def get_pairs_by_id(
             filtered_data.append(pair[0])
 
     filtered_data = list(set(filtered_data))
-    cache_service.save(filtered_data, f"pairs_result_{product_id}", PAIR_CACHE_TIME)
+    await cache_service.save(filtered_data, f"pairs_result_{product_id}", PAIR_CACHE_TIME)
 
     end = perf_counter()
     logging.info(f"get_pairs_by_id took {end - start} seconds")

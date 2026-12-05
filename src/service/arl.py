@@ -1,44 +1,101 @@
-import glob
+import asyncio
 import logging
 from multiprocessing import Pool
 from time import perf_counter
-from typing import Annotated
+from collections.abc import Generator
 
 from apyori import apriori
-from fastapi import Depends
 
-from ..repository.arl_repository import ArlRepository
-from .cache_service import JsonFileCacheService
+from src.repository.arl_repository import ArlRepository
+from src.db import get_session
+
+
+logging = logging.getLogger(__name__)
+
+
+async def _get_repository_data(transactions_postfix: str) -> tuple[list[list[str]], float]:
+        session = get_session()
+        arl_repo: ArlRepository = ArlRepository(await anext(session))
+        transactions, time = await arl_repo.get_transactions(transactions_postfix)
+
+        return transactions, time
+
+
+def _get_results(transactions_postfix: str) -> tuple[float, float, list[tuple[str, str, float, float, float]]]:
+    common_start = perf_counter()
+    
+    transactions, time = asyncio.run(_get_repository_data(transactions_postfix))
+
+    start = perf_counter()
+    rules = apriori(
+        transactions=transactions,
+        min_support=0.000363,
+        min_confidence=0.02,
+        min_lift=3,
+        min_length=2,
+        max_length=2,
+    )
+    end = perf_counter()
+
+    apriori_time = end - start
+
+    logging.info(
+        f"Calculation apriori{transactions_postfix} time: {apriori_time} seconds\n"
+    )
+
+    del transactions
+
+    rules_list = list(rules)
+
+    pairs: list[tuple[str, str, float, float, float]] = []
+    for rule in rules_list:
+        items = tuple(rule.items)
+        if len(items) < 2:
+            continue
+
+        pairs.append(
+            (
+                str(items[0]),
+                str(items[1]),
+                float(rule.support),
+                max(float(stat.confidence) for stat in rule.ordered_statistics),
+                max(float(stat.lift) for stat in rule.ordered_statistics),
+            )
+        )
+
+    common_end = perf_counter()
+
+    logging.info(
+        f"Common time for {transactions_postfix}: {common_end - common_start} seconds"
+    )
+
+    return time, apriori_time, pairs
 
 
 class AssociationRulesMiner:
     def __init__(
         self,
-        arl_repo: Annotated[ArlRepository, Depends(ArlRepository)],
-        cache_service: Annotated[JsonFileCacheService, Depends(JsonFileCacheService)],
         cache_dir: str = "",
         cache_prefix: str = "data_for_arl",
     ):
-        self.arl_repo = arl_repo
-        self.cache_service = cache_service
-        self._pairs_arl = []
         self._cache_dir = cache_dir
         self._cache_prefix = cache_prefix
 
-    def get_pairs(self) -> list[tuple[str, str, float, float, float]]:
-        """public method for getting pairs."""
-        data_paths = list(glob.glob(f"{self._cache_dir}{self._cache_prefix}*.json"))
-        logging.info("Getting pairs from cache")
-        if not self._pairs_arl:
-            self._pairs_arl = self._load_or_calculate(data_paths)
+    async def get_pairs(self) -> list[tuple[str, str, float, float, float]]:
+        data: list[tuple[str, str, float, float, float]] = []
 
-        self._log_pairs_metrics(self._pairs_arl)
-        return self._pairs_arl
+        try:
+            for p in self._calculate_rules():
+                data.extend(p)
+        except StopIteration:
+            data = self._get_unique_products(data)
+            self._log_pairs_metrics(data)
+
+        return data
 
     def _get_unique_products(
         self, pairs: list[tuple[str, str, float, float, float]]
     ) -> list[tuple[str, str, float, float, float]]:
-        """get unique products from pairs."""
         unique_pairs_map: dict[tuple[str, str], tuple[str, str, float, float, float]] = {}
 
         for pair in pairs:
@@ -57,79 +114,7 @@ class AssociationRulesMiner:
 
         return unique_pairs
 
-    def _load_or_calculate(
-        self, data_paths: list[str]
-    ) -> list[tuple[str, str, float, float, float]]:
-        # 1. Попытка загрузить из кеша
-
-        logging.info(f"Loading cached data from {data_paths}")
-        data = self.cache_service.load_many(data_paths)
-
-        # 2. Расчет, если кеш пуст или отсутствует
-        if not data:
-            logging.info("Cache is empty or missing, calculating rules")
-            data = self._calculate_rules()
-
-        data = self._get_unique_products(data)
-
-        return data
-
-    def _get_results(self, transactions_postfix: str) -> tuple[float, float]:
-        common_start = perf_counter()
-        # получение транзакций из одной партицы
-        transactions, time = self.arl_repo.get_transactions(transactions_postfix)
-
-        # Запуск алгоритма Apriori
-        start = perf_counter()
-        rules = apriori(
-            transactions=transactions,
-            min_support=0.000363,
-            min_confidence=0.02,
-            min_lift=3,
-            min_length=2,
-            max_length=2,
-        )
-        end = perf_counter()
-
-        apriori_time = end - start
-
-        logging.info(
-            f"Calculation apriori{transactions_postfix} time: {apriori_time} seconds\n"
-        )
-
-        rules_list = list(rules)
-
-        # Извлекаем только списки товаров из объектов RelationRecord
-        pairs: list[tuple[str, str, float, float, float]] = []
-        for rule in rules_list:
-            items = tuple(rule.items)
-            if len(items) < 2:
-                continue
-
-            pairs.append(
-                (
-                    str(items[0]),
-                    str(items[1]),
-                    float(rule.support),
-                    max(float(stat.confidence) for stat in rule.ordered_statistics),
-                    max(float(stat.lift) for stat in rule.ordered_statistics),
-                )
-            )
-
-        common_end = perf_counter()
-
-        logging.info(
-            f"Common time for {transactions_postfix}: {common_end - common_start} seconds"
-        )
-
-        # Сохраняем результат в кеш
-        self.cache_service.save(
-            pairs, f"{self._cache_prefix}{transactions_postfix}.json"
-        )
-
-        return time, apriori_time
-
-    def _calculate_rules(self) -> list[tuple[str, str, float, float, float]]:
+    def _calculate_rules(self) -> Generator[list[tuple[str, str, float, float, float]]]:
         query_time = 0
         apriori_time = 0
         transactions_postfixes = [
@@ -144,10 +129,12 @@ class AssociationRulesMiner:
         with Pool(processes=3) as pool:
             start = perf_counter()
 
-            r = pool.imap(self._get_results, transactions_postfixes)
+            r = pool.imap(_get_results, transactions_postfixes)
             for result in r:
                 query_time += result[0]
                 apriori_time += result[1]
+                    
+                yield result[2]
 
             end = perf_counter()
 
@@ -155,21 +142,11 @@ class AssociationRulesMiner:
         logging.info(f"apriopi multythread took {apriori_time} seconds")
         logging.info(f"Total time: {end - start} seconds")
 
-        data_paths: list[str] = []
-        for i in transactions_postfixes:
-            data_paths.append(f"{self._cache_dir}{self._cache_prefix}{i}.json")
-
-        return self.cache_service.load_many(data_paths)
 
     def _log_pairs_metrics(
         self, pairs: list[tuple[str, str, float, float, float]]
     ) -> None:
-        """Log aggregate ARL recommendation metrics for final pair list.
-
-        Args:
-            pairs: Final ARL pairs list where each item is expected to contain
-                two associated products.
-        """
+        """Log aggregate ARL recommendation metrics for final pair list."""
         total_pairs = len(pairs)
         unique_products = set[str]()
         support_values: list[float] = []
